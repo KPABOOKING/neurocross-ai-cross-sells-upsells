@@ -5,32 +5,71 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class NC_Matcher {
 
-	private static $candidate_cache = [];
-	private static $parent_term_ids = null;
+	private static $candidate_cache   = [];
+	private static $folder_section_ids = null;
 
 	/**
-	 * Возвращает карту ID всех категорий-разделов (у которых есть дочерние подкатегории)
+	 * Возвращает карту ID ТОЛЬКО пустых разделов-папок (у которых есть подкатегории, но НЕТ собственных товаров).
+	 * Категории, в которых лежат свои товары (например, "Акриловые ванны" с подкатегорией "Каркасы и ноги"),
+	 * папками НЕ считаются и участвуют в подборе.
 	 */
 	public static function get_parent_section_ids() {
-		if ( null !== self::$parent_term_ids ) {
-			return self::$parent_term_ids;
+		if ( null !== self::$folder_section_ids ) {
+			return self::$folder_section_ids;
 		}
+
+		global $wpdb;
 
 		$all_terms = get_terms( [
 			'taxonomy'   => 'product_cat',
 			'hide_empty' => false,
 		] );
 
-		self::$parent_term_ids = [];
-		if ( ! empty( $all_terms ) && ! is_wp_error( $all_terms ) ) {
-			foreach ( $all_terms as $term ) {
-				if ( (int) $term->parent > 0 ) {
-					self::$parent_term_ids[ (int) $term->parent ] = true;
-				}
+		self::$folder_section_ids = [];
+		if ( empty( $all_terms ) || is_wp_error( $all_terms ) ) {
+			return self::$folder_section_ids;
+		}
+
+		$has_children = [];
+		foreach ( $all_terms as $term ) {
+			if ( (int) $term->parent > 0 ) {
+				$has_children[ (int) $term->parent ] = true;
 			}
 		}
 
-		return self::$parent_term_ids;
+		if ( empty( $has_children ) ) {
+			return self::$folder_section_ids;
+		}
+
+		// Считаем реальное количество опубликованных товаров, привязанных НАПРЯМУЮ к каждой категории
+		$direct_rows = $wpdb->get_results(
+			"SELECT tt.term_id, COUNT(DISTINCT p.ID) AS direct_cnt
+			FROM {$wpdb->term_taxonomy} tt
+			INNER JOIN {$wpdb->term_relationships} tr ON tt.term_taxonomy_id = tr.term_taxonomy_id
+			INNER JOIN {$wpdb->posts} p ON tr.object_id = p.ID
+			WHERE tt.taxonomy = 'product_cat'
+			  AND p.post_type = 'product'
+			  AND p.post_status = 'publish'
+			GROUP BY tt.term_id",
+			ARRAY_A
+		);
+
+		$direct_counts = [];
+		if ( ! empty( $direct_rows ) ) {
+			foreach ( $direct_rows as $dr ) {
+				$direct_counts[ (int) $dr['term_id'] ] = (int) $dr['direct_cnt'];
+			}
+		}
+
+		foreach ( array_keys( $has_children ) as $parent_tid ) {
+			$own_products = $direct_counts[ $parent_tid ] ?? 0;
+			// Если у категории есть подкатегории и в ней самой нет собственных товаров — это раздел-папка
+			if ( $own_products <= 0 ) {
+				self::$folder_section_ids[ $parent_tid ] = true;
+			}
+		}
+
+		return self::$folder_section_ids;
 	}
 
 	public static function save_linked_ids( $product_id, $new_ids, $force_overwrite = false ) {
@@ -92,10 +131,11 @@ class NC_Matcher {
 	}
 
 	/**
-	 * Возвращает ТОЛЬКО конечные категории (у которых нет вложенных подкатегорий).
-	 * Любые разделы-родители ("Кухня", "Кухонные мойки", "Сантехника") исключаются.
+	 * Возвращает все товарные категории и подкатегории магазина,
+	 * исключая только пустые верхние разделы-папки (без собственных товаров).
 	 */
 	public static function get_leaf_categories_data() {
+		global $wpdb;
 		$settings  = get_option( 'neurocross_settings', [] );
 		$stop_cats = ( ! empty( $settings['stop_cats'] ) && is_array( $settings['stop_cats'] ) ) ? array_map( 'intval', $settings['stop_cats'] ) : [];
 
@@ -108,24 +148,39 @@ class NC_Matcher {
 			return [];
 		}
 
-		$by_id      = [];
-		$parent_ids = [];
-		foreach ( $all_terms as $term ) {
-			$tid           = (int) $term->term_id;
-			$by_id[ $tid ] = $term;
-			if ( (int) $term->parent > 0 ) {
-				$parent_ids[ (int) $term->parent ] = true;
+		$folder_ids = self::get_parent_section_ids();
+
+		// Получаем точное число прямых товаров в каждой категории
+		$direct_rows = $wpdb->get_results(
+			"SELECT tt.term_id, COUNT(DISTINCT p.ID) AS direct_cnt
+			FROM {$wpdb->term_taxonomy} tt
+			INNER JOIN {$wpdb->term_relationships} tr ON tt.term_taxonomy_id = tr.term_taxonomy_id
+			INNER JOIN {$wpdb->posts} p ON tr.object_id = p.ID
+			WHERE tt.taxonomy = 'product_cat'
+			  AND p.post_type = 'product'
+			  AND p.post_status = 'publish'
+			GROUP BY tt.term_id",
+			ARRAY_A
+		);
+
+		$direct_counts = [];
+		if ( ! empty( $direct_rows ) ) {
+			foreach ( $direct_rows as $dr ) {
+				$direct_counts[ (int) $dr['term_id'] ] = (int) $dr['direct_cnt'];
 			}
 		}
 
-		self::$parent_term_ids = $parent_ids;
+		$by_id = [];
+		foreach ( $all_terms as $term ) {
+			$by_id[ (int) $term->term_id ] = $term;
+		}
 
 		$leaf_list = [];
 		foreach ( $all_terms as $term ) {
 			$tid = (int) $term->term_id;
 
-			// Если категория в стоп-листе ИЛИ у неё есть подкатегории (это Раздел) — пропускаем
-			if ( in_array( $tid, $stop_cats, true ) || isset( $parent_ids[ $tid ] ) ) {
+			// Пропускаем стоп-категории и пустые разделы-папки
+			if ( in_array( $tid, $stop_cats, true ) || isset( $folder_ids[ $tid ] ) ) {
 				continue;
 			}
 
@@ -133,7 +188,8 @@ class NC_Matcher {
 				continue;
 			}
 
-			if ( (int) $term->count <= 0 ) {
+			$real_count = $direct_counts[ $tid ] ?? (int) $term->count;
+			if ( $real_count <= 0 ) {
 				continue;
 			}
 
@@ -159,7 +215,7 @@ class NC_Matcher {
 				'parent_name'   => $parent_name,
 				'ancestor_path' => implode( ' / ', $ancestor_path ),
 				'full_name'     => $parent_name ? $term->name . ' (' . $parent_name . ')' : $term->name,
-				'count'         => (int) $term->count,
+				'count'         => $real_count,
 			];
 		}
 
@@ -239,11 +295,11 @@ class NC_Matcher {
 
 		global $wpdb;
 		$pids            = array_map( function( $r ) { return (int) $r['ID']; }, $post_rows );
-		$parent_sections = self::get_parent_section_ids();
+		$folder_sections = self::get_parent_section_ids();
 
-		$leaf_cats_by_pid = [];
-		$all_cats_by_pid  = [];
-		$attrs_by_pid     = [];
+		$valid_cats_by_pid = [];
+		$all_cats_by_pid   = [];
+		$attrs_by_pid      = [];
 
 		foreach ( array_chunk( $pids, 250 ) as $pid_chunk ) {
 			$placeholders = implode( ',', array_fill( 0, count( $pid_chunk ), '%d' ) );
@@ -267,10 +323,11 @@ class NC_Matcher {
 						$all_cats_by_pid[ $pid ]['ids'][]   = $tid;
 						$all_cats_by_pid[ $pid ]['names'][] = $tr['name'];
 
-						// Записываем только конечные категории (без разделов-родителей)
-						if ( ! isset( $parent_sections[ $tid ] ) ) {
-							$leaf_cats_by_pid[ $pid ]['ids'][]   = $tid;
-							$leaf_cats_by_pid[ $pid ]['names'][] = $tr['name'];
+						// Отбрасываем только пустые разделы-папки ("Сантехника", "Кухня", "Ванны"),
+						// сохраняя реальные категории ("Акриловые ванны", "Каркасы и ноги" и т.д.)
+						if ( ! isset( $folder_sections[ $tid ] ) ) {
+							$valid_cats_by_pid[ $pid ]['ids'][]   = $tid;
+							$valid_cats_by_pid[ $pid ]['names'][] = $tr['name'];
 						}
 					} else {
 						$clean_tax                       = str_replace( 'pa_', '', $tax );
@@ -285,10 +342,9 @@ class NC_Matcher {
 		foreach ( $post_rows as $row ) {
 			$pid = (int) $row['ID'];
 
-			// Используем только конечные подкатегории товара (если товар по ошибке привязан только к разделу — берем его как фолбэк)
-			if ( ! empty( $leaf_cats_by_pid[ $pid ]['ids'] ) ) {
-				$cat_ids   = array_values( array_unique( $leaf_cats_by_pid[ $pid ]['ids'] ) );
-				$cat_names = array_values( array_unique( $leaf_cats_by_pid[ $pid ]['names'] ) );
+			if ( ! empty( $valid_cats_by_pid[ $pid ]['ids'] ) ) {
+				$cat_ids   = array_values( array_unique( $valid_cats_by_pid[ $pid ]['ids'] ) );
+				$cat_names = array_values( array_unique( $valid_cats_by_pid[ $pid ]['names'] ) );
 			} else {
 				$cat_ids   = array_values( array_unique( $all_cats_by_pid[ $pid ]['ids'] ?? [] ) );
 				$cat_names = array_values( array_unique( $all_cats_by_pid[ $pid ]['names'] ?? [] ) );
@@ -312,14 +368,9 @@ class NC_Matcher {
 		return $profiles;
 	}
 
-	/**
-	 * Определяет узкую зону/назначение категории (например: кухн, душ, ванн, раковин, унитаз, биде),
-	 * чтобы никогда не смешивать товары для душа/ванны с кухонными мойками.
-	 */
 	private static function detect_category_zone( $text ) {
 		$text = mb_strtolower( $text );
 
-		// Сначала проверяем прямое целевое назначение после предлогов "для / под / к"
 		if ( preg_match( '/(?:для|под|к)\s+([\p{L}\s\-]+)/ui', $text, $m ) ) {
 			$target = $m[1];
 			if ( false !== mb_strpos( $target, 'кухн' ) || false !== mb_strpos( $target, 'мойк' ) || false !== mb_strpos( $target, 'посуд' ) ) {
@@ -376,6 +427,7 @@ class NC_Matcher {
 			'для', 'под', 'или', 'из', 'на', 'по', 'со', 'от', 'до', 'без',
 			'комплект', 'набор', 'аксессуары', 'прочее', 'разное', 'товары',
 			'искусственного', 'камня', 'нержавейки', 'нержавеющей', 'стали',
+			'акриловые', 'чугунные', 'стальные',
 		];
 
 		$cat_info = [];
@@ -391,7 +443,6 @@ class NC_Matcher {
 				$own_stems[] = mb_strlen( $w ) > 5 ? mb_substr( $w, 0, -2 ) : ( mb_strlen( $w ) > 4 ? mb_substr( $w, 0, -1 ) : $w );
 			}
 
-			// Контекст включает название самой подкатегории + название её родительских разделов (например, "Кухня / Кухонные мойки")
 			$context_str = $c['name'] . ' ' . ( $c['ancestor_path'] ?? $c['parent_name'] );
 			$clean_full  = mb_strtolower( preg_replace( '/[^\p{L}\p{N}\s]/u', ' ', $context_str ) );
 			$full_words  = array_values( array_filter( explode( ' ', $clean_full ), function( $w ) use ( $stop_words ) {
@@ -475,24 +526,29 @@ class NC_Matcher {
 					continue;
 				}
 
-				// Не связываем однотипные товары с одинаковым главным корнем (например, "Мойки из нержавейки" и "Мойки из камня", или "Смесители..." и "Смесители...")
+				// Не связываем однотипные товары с одинаковым главным корнем (например, "Смесители..." и "Смесители...")
 				if ( ! empty( $s_i['main_stem'] ) && $s_i['main_stem'] === $t_i['main_stem'] ) {
 					continue;
 				}
 
-				// Строгая изоляция зон: не связываем кухню с душем/ванной/унитазом и наоборот
+				// Строгая изоляция зон
 				if ( 'general' !== $s_i['zone'] && 'general' !== $t_i['zone'] && $s_i['zone'] !== $t_i['zone'] ) {
 					continue;
 				}
 
 				$score = 0;
 
-				// 1. Совпадение функциональной зоны (кухня с кухней, душ с душем, раковина с раковиной, унитаз с инсталляцией)
+				// Прямая родительско-дочерняя связка (например, "Акриловые ванны" -> "Каркасы и ноги для ванн")
+				if ( $t_i['parent_id'] === $sid || $s_i['parent_id'] === $tid ) {
+					$score += 65;
+				}
+
+				// 1. Совпадение функциональной зоны
 				if ( 'general' !== $s_i['zone'] && $s_i['zone'] === $t_i['zone'] ) {
 					$score += 50;
 				}
 
-				// 2. Перекрестные артикулы в описаниях товаров
+				// 2. Перекрестные артикулы в описаниях
 				if ( ! empty( $s_i['ref_skus'] ) && ! empty( $t_i['own_skus'] ) && array_intersect_key( $s_i['ref_skus'], $t_i['own_skus'] ) ) {
 					$score += 70;
 				}
@@ -500,7 +556,7 @@ class NC_Matcher {
 					$score += 70;
 				}
 
-				// 3. Предложная совместимость ("для раковины", "для кухни", "для душа")
+				// 3. Предложная совместимость ("для ванны", "для кухни", "для душа")
 				if ( preg_match( '/(?:для|под|к|на|в)\s+([\p{L}\p{N}\s\-]+)/ui', $t_i['raw'], $m ) ) {
 					foreach ( $s_i['stems'] as $stem ) {
 						if ( mb_strlen( $stem ) >= 4 && false !== mb_strpos( $m[1], $stem ) ) {
@@ -516,13 +572,13 @@ class NC_Matcher {
 					}
 				}
 
-				// 4. Общие смысловые корни с учетом пути разделов (например, "кухн" у Моек из нержавейки и Смесителей для кухни)
+				// 4. Общие смысловые корни
 				$shared_stems = array_intersect( $s_i['stems'], $t_i['stems'] );
 				if ( ! empty( $shared_stems ) ) {
 					$score += count( $shared_stems ) * 30;
 				}
 
-				// 5. Соседние конечные категории внутри одного родительского раздела
+				// 5. Соседние категории внутри одного раздела
 				if ( $s_i['parent_id'] > 0 && $s_i['parent_id'] === $t_i['parent_id'] ) {
 					$score += 20;
 				}
@@ -532,7 +588,6 @@ class NC_Matcher {
 				}
 			}
 
-			// Если категория нейтральная (zone = general) и не набрала прямых совпадений — подбираем нейтральные аксессуары или соседние по разделу
 			if ( empty( $scored ) ) {
 				foreach ( $cat_info as $tid => $t_i ) {
 					if ( $sid === $tid ) {
@@ -707,7 +762,7 @@ class NC_Matcher {
 
 		try {
 			$caps            = neurocross_get_capabilities();
-			$parent_sections = self::get_parent_section_ids();
+			$folder_sections = self::get_parent_section_ids();
 			$state           = get_option( 'neurocross_bg_state', [] );
 			if ( empty( $state ) || 'running' !== ( $state['status'] ?? '' ) ) {
 				delete_transient( 'neurocross_bg_lock' );
@@ -737,8 +792,7 @@ class NC_Matcher {
 
 			foreach ( $matrix as $m ) {
 				$s = (int) ( $m['s'] ?? 0 );
-				// Игнорируем разделы, если они остались в старом сохранении матрицы
-				if ( ! $s || isset( $parent_sections[ $s ] ) ) {
+				if ( ! $s || isset( $folder_sections[ $s ] ) ) {
 					continue;
 				}
 				if ( ! isset( $rules_by_cat[ $s ] ) ) {
@@ -750,7 +804,7 @@ class NC_Matcher {
 				$sliced_targets = array_slice( (array) ( $m['t'] ?? [] ), 0, $max_targets_allowed );
 				foreach ( $sliced_targets as $tid ) {
 					$tid_int = (int) $tid;
-					if ( $tid_int > 0 && ! isset( $parent_sections[ $tid_int ] ) ) {
+					if ( $tid_int > 0 && ! isset( $folder_sections[ $tid_int ] ) ) {
 						$rules_by_cat[ $s ]['targets'][ $tid_int ] = true;
 						$all_matrix_target_cats[ $tid_int ]        = true;
 					}
@@ -984,7 +1038,7 @@ class NC_Matcher {
 		}
 
 		$caps            = neurocross_get_capabilities();
-		$parent_sections = self::get_parent_section_ids();
+		$folder_sections = self::get_parent_section_ids();
 		$attr_rules      = get_option( 'neurocross_ai_attr_rules', [] );
 		if ( ! is_array( $attr_rules ) ) {
 			$attr_rules = [];
@@ -1005,12 +1059,12 @@ class NC_Matcher {
 
 		foreach ( $matrix as $m ) {
 			$s_id = (int) ( $m['s'] ?? 0 );
-			if ( $s_id > 0 && ! isset( $parent_sections[ $s_id ] ) && in_array( $s_id, $src['cat_ids'], true ) ) {
+			if ( $s_id > 0 && ! isset( $folder_sections[ $s_id ] ) && in_array( $s_id, $src['cat_ids'], true ) ) {
 				$match_mode = $m['mode'] ?? 'auto_smart';
 				$targets    = array_slice( (array) ( $m['t'] ?? [] ), 0, $max_t );
 				foreach ( $targets as $tid ) {
 					$tid_int = (int) $tid;
-					if ( $tid_int > 0 && ! isset( $parent_sections[ $tid_int ] ) ) {
+					if ( $tid_int > 0 && ! isset( $folder_sections[ $tid_int ] ) ) {
 						$target_map[ $tid_int ] = true;
 					}
 				}
@@ -1201,9 +1255,9 @@ class NC_Matcher {
 	}
 
 	public static function fetch_candidates_by_categories( $cat_ids, $only_instock, $generic_vocab, $caps ) {
-		$parent_sections = self::get_parent_section_ids();
-		$cat_ids         = array_values( array_unique( array_filter( array_map( 'intval', (array) $cat_ids ), function( $cid ) use ( $parent_sections ) {
-			return $cid > 0 && ! isset( $parent_sections[ $cid ] );
+		$folder_sections = self::get_parent_section_ids();
+		$cat_ids         = array_values( array_unique( array_filter( array_map( 'intval', (array) $cat_ids ), function( $cid ) use ( $folder_sections ) {
+			return $cid > 0 && ! isset( $folder_sections[ $cid ] );
 		} ) ) );
 
 		if ( empty( $cat_ids ) ) {
