@@ -110,7 +110,7 @@ class NC_Frontend {
 		echo $this->get_products_html( [
 			'id'           => $product->get_id(),
 			'title'        => $settings['block_title'] ?? __( 'С этим товаром покупают', 'neurocross-ai' ),
-			'limit'        => (int) ( $settings['max_items'] ?? 5 ),
+			'limit'        => (int) ( $settings['max_items'] ?? 8 ),
 			'columns'      => (int) ( $settings['columns'] ?? 4 ),
 			'layout'       => $settings['display_layout'] ?? 'slider',
 			'source'       => $settings['display_source'] ?? 'auto',
@@ -127,7 +127,7 @@ class NC_Frontend {
 		$atts     = shortcode_atts( [
 			'id'           => get_the_ID(),
 			'title'        => $settings['block_title'] ?? __( 'С этим товаром покупают', 'neurocross-ai' ),
-			'limit'        => (int) ( $settings['max_items'] ?? 5 ),
+			'limit'        => (int) ( $settings['max_items'] ?? 8 ),
 			'columns'      => (int) ( $settings['columns'] ?? 4 ),
 			'layout'       => $settings['display_layout'] ?? 'slider',
 			'source'       => $settings['display_source'] ?? 'auto',

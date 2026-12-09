@@ -64,13 +64,21 @@ class NC_Sync {
 			return;
 		}
 
+		update_option( 'neurocross_new_products_pending', 0, false );
 		NC_Logger::log( 'Запущена плановая PRO CRON-синхронизация каталога.', 'CRON' );
 		NC_Matcher::start_background_sync_job();
 	}
 
 	public function on_new_product_created( $product_id ) {
-		$pending = (int) get_option( 'neurocross_new_products_pending', 0 );
-		update_option( 'neurocross_new_products_pending', $pending + 1, false );
+		$settings  = get_option( 'neurocross_settings', [] );
+		$auto_sync = neurocross_is_pro() && ( ! empty( $settings['auto_sync_supplier'] ) || ! empty( $settings['enable_cron_sync'] ) );
+
+		if ( ! $auto_sync ) {
+			$pending = (int) get_option( 'neurocross_new_products_pending', 0 );
+			update_option( 'neurocross_new_products_pending', $pending + 1, false );
+		} else {
+			update_option( 'neurocross_new_products_pending', 0, false );
+		}
 
 		if ( neurocross_is_pro() ) {
 			$this->queue_product_sync( $product_id );

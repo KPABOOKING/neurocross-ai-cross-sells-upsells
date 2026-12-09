@@ -79,7 +79,7 @@ class NC_Matcher {
 		}
 
 		$settings       = get_option( 'neurocross_settings', [] );
-		$max_items      = (int) ( $settings['max_items'] ?? 5 );
+		$max_items      = (int) ( $settings['max_items'] ?? 8 );
 		$overwrite_mode = $settings['overwrite_mode'] ?? 'replace';
 		$target_field   = $settings['target_field'] ?? 'both';
 
@@ -130,12 +130,22 @@ class NC_Matcher {
 		return $final_ids;
 	}
 
+	public static function get_matrix_scope( $override = null ) {
+		if ( in_array( $override, [ 'parents', 'subcategories' ], true ) ) {
+			return $override;
+		}
+		$saved = get_option( 'neurocross_matrix_scope', 'subcategories' );
+		return in_array( $saved, [ 'parents', 'subcategories' ], true ) ? $saved : 'subcategories';
+	}
+
 	/**
-	 * Возвращает все товарные категории и подкатегории магазина,
-	 * исключая только пустые верхние разделы-папки (без собственных товаров).
+	 * Возвращает категории строго по выбранному режиму без мешанины:
+	 * - 'parents': только верхние родительские разделы (parent === 0) с суммарным числом товаров
+	 * - 'subcategories': всё внутри разделов, включая вложенные подразделы (parent > 0)
 	 */
-	public static function get_leaf_categories_data() {
+	public static function get_leaf_categories_data( $scope = null ) {
 		global $wpdb;
+		$scope     = self::get_matrix_scope( $scope );
 		$settings  = get_option( 'neurocross_settings', [] );
 		$stop_cats = ( ! empty( $settings['stop_cats'] ) && is_array( $settings['stop_cats'] ) ) ? array_map( 'intval', $settings['stop_cats'] ) : [];
 
@@ -148,82 +158,109 @@ class NC_Matcher {
 			return [];
 		}
 
-		$folder_ids = self::get_parent_section_ids();
+		$by_id      = [];
+		$parent_map = [];
+		foreach ( $all_terms as $term ) {
+			$tid                = (int) $term->term_id;
+			$by_id[ $tid ]      = $term;
+			$parent_map[ $tid ] = (int) $term->parent;
+		}
 
-		// Получаем точное число прямых товаров в каждой категории
-		$direct_rows = $wpdb->get_results(
-			"SELECT tt.term_id, COUNT(DISTINCT p.ID) AS direct_cnt
+		// Подсчёт уникальных опубликованных товаров с учётом вложенности (rollup вверх к родителям)
+		$rel_rows = $wpdb->get_results(
+			"SELECT tt.term_id, tr.object_id
 			FROM {$wpdb->term_taxonomy} tt
 			INNER JOIN {$wpdb->term_relationships} tr ON tt.term_taxonomy_id = tr.term_taxonomy_id
 			INNER JOIN {$wpdb->posts} p ON tr.object_id = p.ID
 			WHERE tt.taxonomy = 'product_cat'
 			  AND p.post_type = 'product'
-			  AND p.post_status = 'publish'
-			GROUP BY tt.term_id",
-			ARRAY_A
+			  AND p.post_status = 'publish'",
+			ARRAY_N
 		);
 
-		$direct_counts = [];
-		if ( ! empty( $direct_rows ) ) {
-			foreach ( $direct_rows as $dr ) {
-				$direct_counts[ (int) $dr['term_id'] ] = (int) $dr['direct_cnt'];
+		$term_products = [];
+		if ( ! empty( $rel_rows ) ) {
+			foreach ( $rel_rows as $rr ) {
+				$tid   = (int) $rr[0];
+				$pid   = (int) $rr[1];
+				$guard = 0;
+				while ( $tid > 0 && $guard < 10 ) {
+					$term_products[ $tid ][ $pid ] = true;
+					$tid = $parent_map[ $tid ] ?? 0;
+					$guard++;
+				}
 			}
 		}
 
-		$by_id = [];
+		$result_list = [];
 		foreach ( $all_terms as $term ) {
-			$by_id[ (int) $term->term_id ] = $term;
-		}
+			$tid       = (int) $term->term_id;
+			$parent_id = (int) $term->parent;
 
-		$leaf_list = [];
-		foreach ( $all_terms as $term ) {
-			$tid = (int) $term->term_id;
-
-			// Пропускаем стоп-категории и пустые разделы-папки
-			if ( in_array( $tid, $stop_cats, true ) || isset( $folder_ids[ $tid ] ) ) {
+			if ( in_array( $tid, $stop_cats, true ) ) {
 				continue;
 			}
-
 			if ( in_array( $term->slug, [ 'uncategorized', 'misc', 'bez-rubriki', 'sin-categoria', 'unbekannt' ], true ) ) {
 				continue;
 			}
 
-			$real_count = $direct_counts[ $tid ] ?? (int) $term->count;
+			// Строгое разделение без мешанины:
+			if ( 'parents' === $scope ) {
+				if ( 0 !== $parent_id ) {
+					continue;
+				}
+			} else {
+				// Режим подкатегорий: всё внутри разделов, включая вложенные подразделы (parent > 0)
+				if ( 0 === $parent_id ) {
+					continue;
+				}
+			}
+
+			$real_count = isset( $term_products[ $tid ] ) ? count( $term_products[ $tid ] ) : 0;
 			if ( $real_count <= 0 ) {
 				continue;
 			}
 
-			$parent_name   = '';
-			$ancestor_path = [];
-			$curr_parent   = (int) $term->parent;
-			$guard         = 0;
+			$parent_name      = '';
+			$root_parent_id   = $tid;
+			$root_parent_name = $term->name;
+			$ancestor_path    = [];
+			$curr_parent      = $parent_id;
+			$guard            = 0;
 
-			while ( $curr_parent > 0 && isset( $by_id[ $curr_parent ] ) && $guard < 6 ) {
+			while ( $curr_parent > 0 && isset( $by_id[ $curr_parent ] ) && $guard < 8 ) {
 				$p_term = $by_id[ $curr_parent ];
 				if ( '' === $parent_name ) {
 					$parent_name = $p_term->name;
 				}
 				array_unshift( $ancestor_path, $p_term->name );
-				$curr_parent = (int) $p_term->parent;
+				$root_parent_id   = (int) $p_term->term_id;
+				$root_parent_name = $p_term->name;
+				$curr_parent      = (int) $p_term->parent;
 				$guard++;
 			}
 
-			$leaf_list[] = [
-				'id'            => $tid,
-				'name'          => $term->name,
-				'parent_id'     => (int) $term->parent,
-				'parent_name'   => $parent_name,
-				'ancestor_path' => implode( ' / ', $ancestor_path ),
-				'full_name'     => $parent_name ? $term->name . ' (' . $parent_name . ')' : $term->name,
-				'count'         => $real_count,
+			$path_str  = implode( ' / ', $ancestor_path );
+			$full_name = $path_str ? $term->name . ' (' . $path_str . ')' : $term->name;
+
+			$result_list[] = [
+				'id'               => $tid,
+				'name'             => $term->name,
+				'parent_id'        => $parent_id,
+				'parent_name'      => $parent_name,
+				'root_parent_id'   => $root_parent_id,
+				'root_parent_name' => $root_parent_name,
+				'ancestor_path'    => $path_str,
+				'full_name'        => $full_name,
+				'count'            => $real_count,
 			];
 		}
 
-		usort( $leaf_list, function( $a, $b ) {
+		usort( $result_list, function( $a, $b ) {
 			return $b['count'] <=> $a['count'];
 		} );
 
-		return $leaf_list;
+		return $result_list;
 	}
 
 	public static function classify_attribute_by_data( $tax_name ) {
@@ -242,8 +279,24 @@ class NC_Matcher {
 			ARRAY_A
 		);
 
+		// Проверка на роль «Материал / Состав» по слагу таксономии или значениям терминов
+		$tax_lower = mb_strtolower( (string) $tax_name );
+		if ( preg_match( '/(material|материал|sostav|состав|pokrytie|покрыт|korpus|корпус|fabric|tkan|ткан)/iu', $tax_lower ) ) {
+			return 'material';
+		}
+
 		if ( empty( $terms_data ) ) {
 			return 'style';
+		}
+
+		$material_hits = 0;
+		foreach ( $terms_data as $td_m ) {
+			if ( preg_match( '/(латун|акрил|керамик|сталь|стекл|чугун|мдф|лдсп|пластик|фарфор|гранит|камен|дерев|нержав|алюмин|силумин|полипропилен|металл|кожа|хлопок|полиэстер|бронз|медь|силикон|резин|кварц|мрамор|фаянс|дюропласт|термопласт|brass|acrylic|ceramic|steel|glass|wood|plastic|metal|leather|cotton)/iu', trim( $td_m['name'] ) ) ) {
+				$material_hits++;
+			}
+		}
+		if ( count( $terms_data ) > 0 && ( $material_hits / count( $terms_data ) ) >= 0.35 ) {
+			return 'material';
 		}
 
 		$total_terms     = count( $terms_data );
@@ -323,11 +376,22 @@ class NC_Matcher {
 						$all_cats_by_pid[ $pid ]['ids'][]   = $tid;
 						$all_cats_by_pid[ $pid ]['names'][] = $tr['name'];
 
-						// Отбрасываем только пустые разделы-папки ("Сантехника", "Кухня", "Ванны"),
-						// сохраняя реальные категории ("Акриловые ванны", "Каркасы и ноги" и т.д.)
-						if ( ! isset( $folder_sections[ $tid ] ) ) {
-							$valid_cats_by_pid[ $pid ]['ids'][]   = $tid;
+						$scope_now = self::get_matrix_scope();
+						if ( 'parents' === $scope_now ) {
+							$root_tid = $tid;
+							$anc      = get_ancestors( $tid, 'product_cat', 'taxonomy' );
+							if ( ! empty( $anc ) ) {
+								$root_tid = (int) end( $anc );
+							}
+							$valid_cats_by_pid[ $pid ]['ids'][]   = $root_tid;
 							$valid_cats_by_pid[ $pid ]['names'][] = $tr['name'];
+						} else {
+							// В режиме подкатегорий приоритет у вложенных категорий (parent > 0)
+							$t_obj = get_term( $tid, 'product_cat' );
+							if ( $t_obj && ! is_wp_error( $t_obj ) && (int) $t_obj->parent > 0 ) {
+								$valid_cats_by_pid[ $pid ]['ids'][]   = $tid;
+								$valid_cats_by_pid[ $pid ]['names'][] = $tr['name'];
+							}
 						}
 					} else {
 						$clean_tax                       = str_replace( 'pa_', '', $tax );
@@ -415,10 +479,10 @@ class NC_Matcher {
 		return 'general';
 	}
 
-	public static function generate_category_matrix() {
+	public static function generate_category_matrix( $scope = null ) {
 		global $wpdb;
 		$caps = neurocross_get_capabilities();
-		$cats = self::get_leaf_categories_data();
+		$cats = self::get_leaf_categories_data( $scope );
 		if ( empty( $cats ) ) {
 			return [];
 		}
@@ -813,7 +877,9 @@ class NC_Matcher {
 
 			global $wpdb;
 			$settings        = get_option( 'neurocross_settings', [] );
-			$max_items       = ! empty( $settings['max_items'] ) ? (int) $settings['max_items'] : 5;
+			$target_field    = ( 'upsells' === ( $settings['target_field'] ?? 'crosssells' ) ) ? 'upsells' : 'crosssells';
+			$is_upsell_mode  = ( 'upsells' === $target_field );
+			$max_items       = ! empty( $settings['max_items'] ) ? (int) $settings['max_items'] : 8;
 			$min_match_score = ! empty( $settings['min_match_score'] ) ? (float) $settings['min_match_score'] : 25.0;
 			$orphan_mode     = $settings['orphan_mode'] ?? 'skip';
 			$only_instock    = ! empty( $settings['only_instock'] );
@@ -862,6 +928,9 @@ class NC_Matcher {
 			$needed_target_cats = [];
 			foreach ( $source_profiles as $sp ) {
 				foreach ( $sp['cat_ids'] as $cid ) {
+					if ( $is_upsell_mode ) {
+						$needed_target_cats[ $cid ] = true;
+					}
 					if ( isset( $rules_by_cat[ $cid ] ) ) {
 						foreach ( array_keys( $rules_by_cat[ $cid ]['targets'] ) as $tcid ) {
 							$needed_target_cats[ $tcid ] = true;
@@ -874,6 +943,26 @@ class NC_Matcher {
 				? self::fetch_candidates_by_categories( array_keys( $needed_target_cats ), $only_instock, $generic_vocab, $caps )
 				: [];
 
+			$price_map = [];
+			if ( $is_upsell_mode ) {
+				$all_price_ids = [];
+				foreach ( $source_profiles as $sp ) {
+					$all_price_ids[ (int) $sp['ID'] ] = true;
+				}
+				foreach ( $candidates_by_cat as $clist ) {
+					foreach ( $clist as $cand ) {
+						$all_price_ids[ (int) $cand['ID'] ] = true;
+					}
+				}
+				if ( ! empty( $all_price_ids ) ) {
+					$id_csv = implode( ',', array_map( 'intval', array_keys( $all_price_ids ) ) );
+					$p_rows = $wpdb->get_results( "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_price' AND post_id IN ({$id_csv})", ARRAY_A );
+					foreach ( (array) $p_rows as $pr ) {
+						$price_map[ (int) $pr['post_id'] ] = (float) $pr['meta_value'];
+					}
+				}
+			}
+
 			$matched_in_batch = 0;
 			$processed_count  = 0;
 			$recent_logs      = isset( $state['recent_logs'] ) && is_array( $state['recent_logs'] ) ? $state['recent_logs'] : [];
@@ -885,10 +974,13 @@ class NC_Matcher {
 				$match_mode = 'auto_smart';
 
 				foreach ( $src['cat_ids'] as $cid ) {
+					if ( $is_upsell_mode ) {
+						$target_map[ $cid ] = true;
+					}
 					if ( isset( $rules_by_cat[ $cid ] ) ) {
 						$match_mode = $rules_by_cat[ $cid ]['mode'];
 						foreach ( array_keys( $rules_by_cat[ $cid ]['targets'] ) as $tcid ) {
-							if ( ! in_array( $tcid, $src['cat_ids'], true ) ) {
+							if ( $is_upsell_mode || ! in_array( $tcid, $src['cat_ids'], true ) ) {
 								$target_map[ $tcid ] = true;
 							}
 						}
@@ -914,7 +1006,25 @@ class NC_Matcher {
 								continue;
 							}
 
+							if ( $is_upsell_mode ) {
+								$src_price  = $price_map[ $src_id ] ?? 0.0;
+								$cand_price = $price_map[ $cand_id ] ?? 0.0;
+								// Апсейл: строго дороже текущего товара (+5% минимум), если цены заданы
+								if ( $src_price > 0 && ( $cand_price <= $src_price * 1.05 || $cand_price > $src_price * 3.5 ) ) {
+									continue;
+								}
+							}
+
 							$score            = self::score_universal_pair( $src_feat, $cand['features'], $match_mode, $attr_rules, $caps );
+							if ( $is_upsell_mode ) {
+								$src_price  = $price_map[ $src_id ] ?? 0.0;
+								$cand_price = $price_map[ $cand_id ] ?? 0.0;
+								if ( $src_price > 0 && $cand_price > $src_price ) {
+									$ratio = $cand_price / $src_price;
+									// Оптимальный шаг апсейла: +10%..+80% дороже
+									$score += ( $ratio >= 1.10 && $ratio <= 1.80 ) ? 25.0 : 10.0;
+								}
+							}
 							$effective_thresh = ( 'any_in_cat' === $match_mode ) ? 15.0 : $min_match_score;
 
 							$cand_entry = [
@@ -1077,7 +1187,7 @@ class NC_Matcher {
 
 		$settings      = get_option( 'neurocross_settings', [] );
 		$only_instock  = ! empty( $settings['only_instock'] );
-		$max_items     = ! empty( $settings['max_items'] ) ? (int) $settings['max_items'] : 5;
+		$max_items     = ! empty( $settings['max_items'] ) ? (int) $settings['max_items'] : 8;
 		$generic_vocab = self::get_store_generic_vocabulary();
 		$cands_by_cat  = self::fetch_candidates_by_categories( array_keys( $target_map ), $only_instock, $generic_vocab, $caps );
 		$src_feat      = self::extract_universal_features( $src, $generic_vocab );
@@ -1202,6 +1312,7 @@ class NC_Matcher {
 		$sku_w   = (float) ( $caps['sku_weight'] ?? 60.0 );
 		$size_w  = (float) ( $caps['size_weight'] ?? 40.0 );
 		$brand_w = (float) ( $caps['brand_weight'] ?? 25.0 );
+		$mat_w   = (float) ( $caps['material_weight'] ?? 20.0 );
 		$style_w = (float) ( $caps['style_weight'] ?? 10.0 );
 		$conf_p  = (float) ( $caps['conflict_pen'] ?? -80.0 );
 
@@ -1228,6 +1339,8 @@ class NC_Matcher {
 						$score += $size_w;
 					} elseif ( 'boost_brand' === $role ) {
 						$score += $brand_w;
+					} elseif ( 'material' === $role ) {
+						$score += $mat_w;
 					} else {
 						$score += $style_w;
 					}
@@ -1255,9 +1368,8 @@ class NC_Matcher {
 	}
 
 	public static function fetch_candidates_by_categories( $cat_ids, $only_instock, $generic_vocab, $caps ) {
-		$folder_sections = self::get_parent_section_ids();
-		$cat_ids         = array_values( array_unique( array_filter( array_map( 'intval', (array) $cat_ids ), function( $cid ) use ( $folder_sections ) {
-			return $cid > 0 && ! isset( $folder_sections[ $cid ] );
+		$cat_ids = array_values( array_unique( array_filter( array_map( 'intval', (array) $cat_ids ), function( $cid ) {
+			return $cid > 0;
 		} ) ) );
 
 		if ( empty( $cat_ids ) ) {
@@ -1281,12 +1393,29 @@ class NC_Matcher {
 			return $grouped;
 		}
 
+		// Расширяем каждую целевую категорию до её дочерних подразделов (работает и для parents, и для вложенных подкатегорий)
+		$expanded_terms = [];
+		$child_to_target = [];
+		foreach ( $missing_cats as $mcid ) {
+			$expanded_terms[] = $mcid;
+			$child_to_target[ $mcid ][] = $mcid;
+			$children = get_term_children( $mcid, 'product_cat' );
+			if ( ! is_wp_error( $children ) && ! empty( $children ) ) {
+				foreach ( $children as $ch_id ) {
+					$ch_id = (int) $ch_id;
+					$expanded_terms[] = $ch_id;
+					$child_to_target[ $ch_id ][] = $mcid;
+				}
+			}
+		}
+		$expanded_terms = array_values( array_unique( $expanded_terms ) );
+
 		$pool_limit    = min( 1200, max( 150, count( $missing_cats ) * $per_cat_max ) );
-		$placeholders  = implode( ',', array_fill( 0, count( $missing_cats ), '%d' ) );
+		$placeholders  = implode( ',', array_fill( 0, count( $expanded_terms ), '%d' ) );
 		$instock_join  = $only_instock ? " INNER JOIN {$wpdb->prefix}wc_product_meta_lookup pm ON p.ID = pm.product_id " : '';
 		$instock_where = $only_instock ? " AND pm.stock_status = 'instock' " : '';
 
-		$query_params = array_merge( $missing_cats, [ $pool_limit ] );
+		$query_params = array_merge( $expanded_terms, [ $pool_limit ] );
 		$sql          = $wpdb->prepare(
 			"SELECT DISTINCT p.ID, p.post_title, SUBSTRING(p.post_excerpt, 1, 250) AS post_excerpt, SUBSTRING(p.post_content, 1, 500) AS post_content
 			FROM {$wpdb->posts} p
@@ -1315,10 +1444,18 @@ class NC_Matcher {
 
 		foreach ( $profiles as $prof ) {
 			$prof['features'] = self::extract_universal_features( $prof, $generic_vocab );
+			$assigned_targets = [];
 			foreach ( $prof['cat_ids'] as $cid ) {
 				$cid = (int) $cid;
-				if ( isset( self::$candidate_cache[ $cid ] ) && count( self::$candidate_cache[ $cid ] ) < $per_cat_max ) {
-					self::$candidate_cache[ $cid ][] = $prof;
+				if ( isset( $child_to_target[ $cid ] ) ) {
+					foreach ( $child_to_target[ $cid ] as $target_cid ) {
+						$assigned_targets[ $target_cid ] = true;
+					}
+				}
+			}
+			foreach ( array_keys( $assigned_targets ) as $target_cid ) {
+				if ( isset( self::$candidate_cache[ $target_cid ] ) && count( self::$candidate_cache[ $target_cid ] ) < $per_cat_max ) {
+					self::$candidate_cache[ $target_cid ][] = $prof;
 				}
 			}
 		}

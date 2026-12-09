@@ -3,7 +3,7 @@
  * Plugin Name: NeuroCross AI — Cross-Sells & Upsells
  * Plugin URI:  https://neurocross.ru
  * Description: 5-шаговый Мастер ИИ-Пилота (WebGPU) и умный серверный генератор сопутствующих товаров (Cross-Sells и Upsells) для WooCommerce.
- * Version:     2.0.0
+ * Version: 3.1.1
  * Author:      Артем Федоров (NeuroLocal)
  * Author URI:  https://neurocross.ru
  * Text Domain: neurocross-ai
@@ -15,8 +15,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'NEUROCROSS_VERSION', '2.0.0' );
-define( 'NEUROCROSS_MIN_PRO_VERSION', '2.0.0' );
+define( 'NEUROCROSS_VERSION', '3.1.1' );
+define( 'NEUROCROSS_MIN_PRO_VERSION', '3.0.0' );
 define( 'NEUROCROSS_FREE_LIMIT', 500 );
 define( 'NEUROCROSS_FREE_CAT_CAP', 2 );
 define( 'NEUROCROSS_FREE_ATTR_CAP', 5 );
@@ -49,7 +49,7 @@ if ( ! function_exists( 'neurocross_get_capabilities' ) ) {
 			return [
 				'is_pro'        => true,
 				'product_limit' => 999999,
-				'matrix_cap'    => (int) ( $pro_caps['matrix_cap'] ?? 10 ),
+				'matrix_cap'    => max( 12, (int) ( $pro_caps['matrix_cap'] ?? 12 ) ),
 				'attr_cap'      => 100,
 				'batch_limit'   => (int) ( $pro_caps['batch_limit'] ?? 50 ),
 				'sku_weight'    => (float) ( $pro_caps['sku_weight'] ?? 80.0 ),
@@ -135,6 +135,6 @@ add_action( 'admin_notices', function() {
 	}
 	$warn = neurocross_get_version_mismatch_Warning();
 	if ( ! empty( $warn ) ) {
-		echo '<div class="notice notice-warning" style="border-left-color:#9333ea;"><p><strong>⚡ NeuroCross AI:</strong> ' . esc_html( $warn ) . '</p></div>';
+		echo '<div class="notice notice-warning" style="border-left-color:#9333ea;"><p><strong>NeuroCross AI:</strong> ' . esc_html( $warn ) . '</p></div>';
 	}
 } );
